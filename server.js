@@ -102,11 +102,47 @@ function handleSession(sock) {
   let ff = null, started = false, bytes = 0, t0 = Date.now(), dead = false;
   const send = obj => sendFrame(sock, 1, JSON.stringify(obj));
   const killTimer = setTimeout(() => cleanup(), MAX_MS);
+  /* Input pacer: browser chunks can arrive in bursts; feed ffmpeg at a
+     steady token-bucket rate so RTMP ingest never starves between bursts. */
+  let paceQ = [], paceBytes = 0, paceRate = 0, paceTokens = 0,
+      paceLast = Date.now(), paceTimer = null, stdinBlocked = false;
+  /* Mid-live destination add: extra ffmpeg per added destination, fed
+     the cached init chunk + live slices. Main destinations use tee. */
+  let firstChunk = null, sessCfg = null;
+  const extraFfs = new Map();
+  const destState = { youtube: "off", facebook: "off" };
+  function sendStatus() {
+    send({ type: "status", youtube: destState.youtube, facebook: destState.facebook });
+  }
+  function drainPace() {
+    if (!ff || !paceRate) return;
+    const now = Date.now();
+    paceTokens = Math.min(paceRate * 0.35, paceTokens + (now - paceLast) / 1000 * paceRate);
+    paceLast = now;
+    while (paceQ.length && paceTokens > 0 && !stdinBlocked) {
+      const head = paceQ[0];
+      const n = Math.min(head.length, Math.floor(paceTokens));
+      if (n <= 0) break;
+      const slice = head.subarray(0, n);
+      paceQ[0] = head.subarray(n);
+      if (!paceQ[0].length) paceQ.shift();
+      paceBytes -= n; paceTokens -= n;
+      for (const x of extraFfs.values()) { try { x.stdin.write(slice); } catch {} }
+      if (!ff.stdin.write(slice)) {
+        stdinBlocked = true;
+        ff.stdin.once("drain", () => { stdinBlocked = false; drainPace(); });
+      }
+    }
+    if (paceBytes < 1024 * 1024) { try { sock.resume(); } catch {} }
+  }
 
   function cleanup() {
     if (dead) return; dead = true;
     clearTimeout(killTimer);
+    if (paceTimer) clearInterval(paceTimer);
     active--;
+    for (const x of extraFfs.values()) { try { x.stdin.end(); } catch {} setTimeout(() => { try { x.kill("SIGKILL"); } catch {} }, 3000); }
+    extraFfs.clear();
     if (ff) { try { ff.stdin.end(); } catch {} setTimeout(() => { try { ff.kill("SIGKILL"); } catch {} }, 3000); ff = null; }
     try { sock.destroy(); } catch {}
   }
@@ -124,33 +160,45 @@ function handleSession(sock) {
     if (fb?.enabled && (TEST_FB || keyOk(fb.key)))
       dests.push({ name: "facebook", url: TEST_FB || ("rtmps://live-api-s.facebook.com:443/rtmp/" + fb.key) });
     if (!dests.length) { send({ type: "error", message: "bad-key" }); return cleanup(); }
-    // Free host has ~0.25 CPU: H.264 from browser = stream-copy (near-zero CPU).
-    // VP8 fallback = ultrafast transcode capped at 480p so it can keep realtime.
-    const copyMode = cfg.codec === "h264";
+    // Stability fix (2026-12-30 real YouTube test: "not receiving enough
+    // video", health Poor): stream-copy forwarded the browser's bursty
+    // VBR chunks straight to YouTube. Now transcode once to strict CBR
+    // 720p25, 2s GOP, 1s VBV — steady ingest YouTube accepts. Railway
+    // trial has ~1 vCPU; ultrafast 720p25 fits. RELAY_COPY=1 reverts.
+    const copyMode = process.env.RELAY_COPY === "1" && cfg.codec === "h264";
+    const portrait = (cfg.height || 0) > (cfg.width || 0);
+    const tw = portrait ? 720 : 1280, th = portrait ? 1280 : 720;
     const args = ["-hide_banner", "-loglevel", "error",
-      "-fflags", "+genpts", "-i", "pipe:0"];
+      "-fflags", "+genpts+discardcorrupt", "-i", "pipe:0"];
     if (copyMode) {
       // tee slave header fails with copied H.264; one output per destination instead
       dests.forEach(d => args.push("-map", "0:v", "-map", "0:a",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-        "-f", "flv", d.url));
+        "-max_muxing_queue_size", "2048", "-flvflags", "no_duration_filesize",
+        "-flush_packets", "1", "-f", "flv", d.url));
     } else {
-      const tw = Math.min(w, 854), th = Math.min(h, 854);
       args.push(
-        "-vf", `scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=30`,
-        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "high",
-        "-b:v", bitrate + "k", "-maxrate", bitrate + "k", "-bufsize", (bitrate * 2) + "k",
-        "-pix_fmt", "yuv420p", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2");
-    }
-    if (!copyMode) {
+        "-map", "0:v", "-map", "0:a?",
+        "-vf", `scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
+        "-af", "aresample=async=1:first_pts=0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-profile:v", "high", "-level", "4.0",
+        "-b:v", bitrate + "k", "-minrate", bitrate + "k",
+        "-maxrate", bitrate + "k", "-bufsize", bitrate + "k",
+        "-x264-params", "nal-hrd=cbr:force-cfr=1",
+        "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-max_muxing_queue_size", "2048", "-flush_packets", "1",
+        "-max_delay", "0", "-muxdelay", "0", "-muxpreload", "0");
       if (dests.length === 1) {
-        args.push("-f", "flv", dests[0].url);
+        args.push("-flvflags", "no_duration_filesize", "-f", "flv", dests[0].url);
       } else {
-        args.push("-f", "tee", "-map", "0:v", "-map", "0:a",
-          dests.map(d => `[f=flv:onfail=ignore]${d.url}`).join("|"));
+        args.push("-f", "tee",
+          dests.map(d => `[f=flv:flvflags=no_duration_filesize:onfail=ignore]${d.url}`).join("|"));
       }
     }
+    sessCfg = { bitrate, copyMode, tw, th };
+    dests.forEach(d => destState[d.name] = "live");
     ff = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
     let errTail = "";
     ff.stderr.on("data", d => { errTail = (errTail + d.toString()).slice(-500); });
@@ -164,11 +212,71 @@ function handleSession(sock) {
       cleanup();
     });
     ff.stdin.on("error", () => {});
+    paceRate = (bitrate + 300) * 1000 / 8 * 1.15; // bytes/sec incl audio+overhead
+    paceTokens = paceRate * 0.2;
+    paceLast = Date.now();
+    paceTimer = setInterval(drainPace, 20);
     started = true;
-    const st = { type: "status", youtube: "off", facebook: "off" };
-    dests.forEach(d => st[d.name] = "live");
-    setTimeout(() => { if (!dead) send(st); }, 1500);
+    setTimeout(() => { if (!dead) sendStatus(); }, 500);
     console.log("live started dests=" + dests.map(d => d.name).join(",") + " bitrate=" + bitrate);
+  }
+
+  function destUrl(name, key) {
+    const keyOk = k => typeof k === "string" && k.length >= 8 && k.length <= 200 && !/[\s/\\]/.test(k);
+    if (name === "youtube" && (TEST_YT || keyOk(key)))
+      return TEST_YT || ("rtmp://a.rtmp.youtube.com/live2/" + key);
+    if (name === "facebook" && (TEST_FB || keyOk(key)))
+      return TEST_FB || ("rtmps://live-api-s.facebook.com:443/rtmp/" + key);
+    return null;
+  }
+  function addDest(name, key) {
+    if (!started || !sessCfg || extraFfs.has(name) || destState[name] === "live") return;
+    const url = destUrl(name, key);
+    if (!url) { destState[name] = "error"; sendStatus(); return; }
+    const { bitrate, copyMode, tw, th } = sessCfg;
+    const args = ["-hide_banner", "-loglevel", "error",
+      "-fflags", "+genpts+discardcorrupt", "-i", "pipe:0"];
+    if (copyMode) {
+      args.push("-map", "0:v", "-map", "0:a", "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2");
+    } else {
+      args.push("-map", "0:v", "-map", "0:a?",
+        "-vf", `scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
+        "-af", "aresample=async=1:first_pts=0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-profile:v", "high", "-level", "4.0",
+        "-b:v", bitrate + "k", "-minrate", bitrate + "k",
+        "-maxrate", bitrate + "k", "-bufsize", bitrate + "k",
+        "-x264-params", "nal-hrd=cbr:force-cfr=1",
+        "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2");
+    }
+    args.push("-max_muxing_queue_size", "2048", "-flush_packets", "1",
+      "-max_delay", "0", "-muxdelay", "0", "-muxpreload", "0",
+      "-flvflags", "no_duration_filesize", "-f", "flv", url);
+    const x = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
+    x.stderr.on("data", () => {});
+    x.stdin.on("error", () => {});
+    x.on("close", () => {
+      if (extraFfs.get(name) === x) {
+        extraFfs.delete(name);
+        if (!dead) { destState[name] = "error"; sendStatus(); }
+      }
+    });
+    extraFfs.set(name, x);
+    if (firstChunk) { try { x.stdin.write(firstChunk); } catch {} }
+    destState[name] = "live";
+    setTimeout(() => { if (!dead) sendStatus(); }, 500);
+    console.log("live dest added " + name); // never log url/key
+  }
+  function removeDest(name) {
+    const x = extraFfs.get(name);
+    if (!x) return;
+    extraFfs.delete(name);
+    try { x.stdin.end(); } catch {}
+    setTimeout(() => { try { x.kill("SIGKILL"); } catch {} }, 2000);
+    destState[name] = "off";
+    sendStatus();
   }
 
   sock.on("data", chunk => {
@@ -198,12 +306,17 @@ function handleSession(sock) {
       if (msgOp === 1) {
         let m; try { m = JSON.parse(payload.toString()); } catch { continue; }
         if (m.type === "start" && !started) startFfmpeg(m);
+        else if (m.type === "addDest") addDest(m.destination, m.key);
+        else if (m.type === "removeDest") removeDest(m.destination);
         else if (m.type === "stop") return cleanup();
       } else if (msgOp === 2 && ff && started) {
         bytes += payload.length;
         const elapsed = (Date.now() - t0) / 1000;
         if (elapsed > 10 && bytes / elapsed > 1.2 * 1024 * 1024) return cleanup(); // ~9.6Mbps cap
-        if (!ff.stdin.write(payload)) { sock.pause(); ff.stdin.once("drain", () => sock.resume()); }
+        if (!firstChunk) firstChunk = Buffer.from(payload);
+        paceQ.push(payload); paceBytes += payload.length;
+        if (paceBytes > 6 * 1024 * 1024) { try { sock.pause(); } catch {} }
+        drainPace();
       }
     }
   });
