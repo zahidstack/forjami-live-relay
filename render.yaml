@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: forjami-live-relay
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: MAX_SESSIONS
+        value: "1"
