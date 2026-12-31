@@ -9,7 +9,7 @@ const SECRET = process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex"
 const MAX_SESSIONS = +(process.env.MAX_SESSIONS || 1);
 const MAX_MS = +(process.env.MAX_LIVE_MS || 4 * 3600 * 1000);
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
-  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,http://127.0.0.1:8901,http://localhost:8901")
+  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,http://127.0.0.1:8901,http://localhost:8901,https://zahidstack-video-live.vercel.app")
   .split(",").map(s => s.trim());
 const TEST_YT = process.env.TEST_RTMP_YT || "";   // test sinks only, unset in prod
 const TEST_FB = process.env.TEST_RTMP_FB || "";
