@@ -14,6 +14,42 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
   .split(",").map(s => s.trim());
 const TEST_YT = process.env.TEST_RTMP_YT || "";   // test sinks only, unset in prod
 const TEST_FB = process.env.TEST_RTMP_FB || "";
+const TEST_BASE = process.env.TEST_RTMP_BASE || ""; // test only: per-destination file sink prefix
+const MAX_DESTS = Math.min(10, Math.max(1, +(process.env.MAX_DESTS || 6)));
+/* Multi-destination: array [{id,platform,label,key,enabled}] (host + guest
+   channels, several YouTube/Facebook at once), legacy {youtube,facebook}
+   object still accepted. Cap MAX_DESTS. Keys memory-only, never logged. */
+function normalizeDests(input){
+  let list=[];
+  if(Array.isArray(input)) list=input;
+  else if(input&&Array.isArray(input.list)) list=input.list;
+  else if(input&&typeof input==="object")
+    list=["youtube","facebook"].filter(k=>input[k]).map(k=>({id:k,platform:k,...input[k]}));
+  const seen=new Set(), out=[];
+  for(const d of list.slice(0,MAX_DESTS)){
+    if(!d||d.enabled===false) continue;
+    const platform=d.platform==="facebook"?"facebook":d.platform==="youtube"?"youtube":null;
+    if(!platform) continue;
+    let id=String(d.id||platform).toLowerCase().replace(/[^a-z0-9_-]/g,"").slice(0,32)||platform;
+    if(seen.has(id)) id=(id+"-"+out.length).slice(0,32);
+    seen.add(id);
+    const label=String(d.label||"").replace(/[\u0000-\u001f\u007f]/g,"").trim().slice(0,40);
+    out.push({id,platform,label,key:typeof d.key==="string"?d.key.trim():""});
+  }
+  return out;
+}
+function destUrlFor(d){
+  const ok=k=>typeof k==="string"&&k.length>=8&&k.length<=200&&!/[\s/\\]/.test(k);
+  if(TEST_BASE) return TEST_BASE+d.id+".flv";
+  if(d.platform==="youtube"&&(TEST_YT||ok(d.key)))return TEST_YT||("rtmp://a.rtmp.youtube.com/live2/"+d.key);
+  if(d.platform==="facebook"&&(TEST_FB||ok(d.key)))return TEST_FB||("rtmps://live-api-s.facebook.com:443/rtmp/"+d.key);
+  return null;
+}
+function resolveDests(input){
+  const list=normalizeDests(input);
+  const dests=list.map(d=>({...d,name:d.label||d.platform,url:destUrlFor(d)}));
+  return dests.every(d=>d.url)?dests:null; // any bad key = reject, never silently drop a channel
+}
 
 let active = 0;
 const tokenHits = new Map(); // ip -> [timestamps]
@@ -70,12 +106,6 @@ function vlVideoUrl(raw){
   if(!/\.(mp4|mov|webm|mkv|m4v)(\?|$)/i.test(u.pathname+u.search))return null;
   return u.toString();
 }
-function vlDest(name,key){
-  const ok=k=>typeof k==="string"&&k.length>=8&&k.length<=200&&!/[\s/\\]/.test(k);
-  if(name==="youtube"&&(TEST_YT||ok(key)))return TEST_YT||("rtmp://a.rtmp.youtube.com/live2/"+key);
-  if(name==="facebook"&&(TEST_FB||ok(key)))return TEST_FB||("rtmps://live-api-s.facebook.com:443/rtmp/"+key);
-  return null;
-}
 async function vlHandle(req,res,url){
   if(!url.pathname.startsWith("/video-live/"))return false;
   if(!vlOriginOk(req)){vlJson(res,403,{error:"origin"});return true;}
@@ -113,10 +143,8 @@ async function vlHandle(req,res,url){
     if(j.uploadId&&vlUploads.has(j.uploadId)){const u=vlUploads.get(j.uploadId);u.used=true;input=u.file;tempFile=u.file;vlUploads.delete(j.uploadId);}
     else input=vlVideoUrl(j.url);
     if(!input){vlJson(res,400,{error:"bad-video-link",hint:"Public Google Drive link or direct https MP4 link, or upload a small file."});return true;}
-    const dests=[];
-    if(j.destinations?.youtube?.enabled){const u=vlDest("youtube",j.destinations.youtube.key);if(u)dests.push({name:"youtube",url:u});}
-    if(j.destinations?.facebook?.enabled){const u=vlDest("facebook",j.destinations.facebook.key);if(u)dests.push({name:"facebook",url:u});}
-    if(!dests.length){vlJson(res,400,{error:"bad-key"});return true;}
+    const dests=resolveDests(j.destinations);
+    if(!dests||!dests.length){vlJson(res,400,{error:"bad-key",hint:"Check every destination stream key (max "+MAX_DESTS+" destinations)."});return true;}
     // Schedule: startAt epoch ms (site sends Asia/Dhaka choice converted), optional endAt/durationMin.
     const now=Date.now();
     const startAt=+j.startAt||0;
@@ -167,12 +195,12 @@ async function vlHandle(req,res,url){
       sess.timer=setTimeout(()=>sess.stop("auto-stopped-cap"),durMs);
       ff.on("close",()=>sess.stop(sess.loop?"error":"ended"));
       ff.on("error",()=>sess.stop("error"));
-      console.log("video-live started dests="+sess.destNames.join(",")+" loop="+sess.loop); // never log url/keys
+      console.log("video-live started dests="+dests.length+" loop="+sess.loop); // never log url/keys/labels
     };
     vlSessions.set(code,sess);
     if(startAt>now+5e3){
       sess.schedTimer=setTimeout(launch,startAt-now);
-      console.log("video-live scheduled dests="+sess.destNames.join(",")); // never log url/keys
+      console.log("video-live scheduled dests="+dests.length); // never log url/keys/labels
       vlJson(res,200,{code,state:"scheduled",scheduledStart:startAt,endsAt:startAt+durMs,maxHours:MAX_MS/3600e3,
         warning:"Keys held in server memory until start; server restart loses this schedule."});
     }else{
@@ -191,7 +219,7 @@ const server = http.createServer(async (req, res) => {
   if (await vlHandle(req,res,new URL(req.url,"http://x"))) return;
   if (req.url === "/health" || req.url === "/healthz") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS, maxHours: MAX_MS/3600e3 }));
+    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS, maxHours: MAX_MS/3600e3, maxDests: MAX_DESTS }));
   }
   if (req.url === "/token") {
     const ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket.remoteAddress || "?";
@@ -250,10 +278,15 @@ function handleSession(sock) {
      the cached init chunk + live slices. Main destinations use tee. */
   let firstChunk = null, sessCfg = null;
   const extraFfs = new Map();
-  const destState = { youtube: "off", facebook: "off" };
+  const destState = {}; // id -> state; legacy youtube/facebook = first of each platform
+  let liveDestIds = new Set();
   function sendStatus() {
-    send({ type: "status", youtube: destState.youtube, facebook: destState.facebook });
+    const first = pl => { const d=[...liveDestIds].find(id=>destPlatform[id]===pl);
+      return d?destState[d]:"off"; };
+    send({ type: "status", destinations: {...destState},
+           youtube: first("youtube"), facebook: first("facebook") });
   }
+  const destPlatform = {};
   function drainPace() {
     if (!ff || !paceRate) return;
     const now = Date.now();
@@ -292,14 +325,9 @@ function handleSession(sock) {
   function startFfmpeg(cfg) {
     const bitrate = Math.min(4500, Math.max(800, +cfg.bitrateKbps || 3500));
     const w = cfg.width === 720 ? 720 : 1280, h = cfg.height === 720 ? 720 : 1280;
-    const dests = [];
-    const yt = cfg.destinations?.youtube, fb = cfg.destinations?.facebook;
-    const keyOk = k => typeof k === "string" && k.length >= 8 && k.length <= 200 && !/[\s/\\]/.test(k);
-    if (yt?.enabled && (TEST_YT || keyOk(yt.key)))
-      dests.push({ name: "youtube", url: TEST_YT || ("rtmp://a.rtmp.youtube.com/live2/" + yt.key) });
-    if (fb?.enabled && (TEST_FB || keyOk(fb.key)))
-      dests.push({ name: "facebook", url: TEST_FB || ("rtmps://live-api-s.facebook.com:443/rtmp/" + fb.key) });
-    if (!dests.length) { send({ type: "error", message: "bad-key" }); return cleanup(); }
+    const dests = resolveDests(cfg.destinations);
+    if (!dests || !dests.length) { send({ type: "error", message: "bad-key" }); return cleanup(); }
+    dests.forEach(d => { liveDestIds.add(d.id); destPlatform[d.id] = d.platform; });
     // Stability fix (2026-12-30 real YouTube test: "not receiving enough
     // video", health Poor): stream-copy forwarded the browser's bursty
     // VBR chunks straight to YouTube. Now transcode once to strict CBR
@@ -338,15 +366,14 @@ function handleSession(sock) {
       }
     }
     sessCfg = { bitrate, copyMode, tw, th };
-    dests.forEach(d => destState[d.name] = "live");
+    dests.forEach(d => destState[d.id] = "live");
     ff = spawn("ffmpeg", args, { stdio: ["pipe", "ignore", "pipe"] });
     let errTail = "";
     ff.stderr.on("data", d => { errTail = (errTail + d.toString()).slice(-500); });
     ff.on("error", () => { send({ type: "error", message: "ffmpeg" }); cleanup(); });
     ff.on("close", code => {
       if (!dead && started) {
-        const st = {}; dests.forEach(d => st[d.name] = "error");
-        send({ type: "status", youtube: st.youtube || "off", facebook: st.facebook || "off" });
+        dests.forEach(d => destState[d.id] = "error"); sendStatus();
         console.log("ffmpeg closed code=" + code); // never log urls/keys
       }
       cleanup();
@@ -358,20 +385,16 @@ function handleSession(sock) {
     paceTimer = setInterval(drainPace, 20);
     started = true;
     setTimeout(() => { if (!dead) sendStatus(); }, 500);
-    console.log("live started dests=" + dests.map(d => d.name).join(",") + " bitrate=" + bitrate);
+    console.log("live started dests=" + dests.length + " bitrate=" + bitrate); // never log keys/labels
   }
 
-  function destUrl(name, key) {
-    const keyOk = k => typeof k === "string" && k.length >= 8 && k.length <= 200 && !/[\s/\\]/.test(k);
-    if (name === "youtube" && (TEST_YT || keyOk(key)))
-      return TEST_YT || ("rtmp://a.rtmp.youtube.com/live2/" + key);
-    if (name === "facebook" && (TEST_FB || keyOk(key)))
-      return TEST_FB || ("rtmps://live-api-s.facebook.com:443/rtmp/" + key);
-    return null;
-  }
-  function addDest(name, key) {
+  function addDest(dest) {
+    const [d] = normalizeDests([dest]);
+    if (!d) return;
+    const name = d.id;
     if (!started || !sessCfg || extraFfs.has(name) || destState[name] === "live") return;
-    const url = destUrl(name, key);
+    if (liveDestIds.size >= MAX_DESTS) { destState[name] = "error"; sendStatus(); return; }
+    const url = destUrlFor(d);
     if (!url) { destState[name] = "error"; sendStatus(); return; }
     const { bitrate, copyMode, tw, th } = sessCfg;
     const args = ["-hide_banner", "-loglevel", "error",
@@ -403,16 +426,16 @@ function handleSession(sock) {
         if (!dead) { destState[name] = "error"; sendStatus(); }
       }
     });
-    extraFfs.set(name, x);
+    extraFfs.set(name, x); liveDestIds.add(name); destPlatform[name] = d.platform;
     if (firstChunk) { try { x.stdin.write(firstChunk); } catch {} }
     destState[name] = "live";
     setTimeout(() => { if (!dead) sendStatus(); }, 500);
-    console.log("live dest added " + name); // never log url/key
+    console.log("live dest added platform=" + d.platform); // never log url/key/label
   }
   function removeDest(name) {
     const x = extraFfs.get(name);
     if (!x) return;
-    extraFfs.delete(name);
+    extraFfs.delete(name); liveDestIds.delete(name);
     try { x.stdin.end(); } catch {}
     setTimeout(() => { try { x.kill("SIGKILL"); } catch {} }, 2000);
     destState[name] = "off";
@@ -446,8 +469,8 @@ function handleSession(sock) {
       if (msgOp === 1) {
         let m; try { m = JSON.parse(payload.toString()); } catch { continue; }
         if (m.type === "start" && !started) startFfmpeg(m);
-        else if (m.type === "addDest") addDest(m.destination, m.key);
-        else if (m.type === "removeDest") removeDest(m.destination);
+        else if (m.type === "addDest") addDest(m.dest || { id: m.destination, platform: m.destination, key: m.key });
+        else if (m.type === "removeDest") removeDest(m.id || m.destination);
         else if (m.type === "stop") return cleanup();
       } else if (msgOp === 2 && ff && started) {
         bytes += payload.length;
