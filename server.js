@@ -3,13 +3,14 @@
 const http = require("http");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
+const fs=require("fs"),os=require("os"),path=require("path");
 
 const PORT = +(process.env.PORT || 8080);
 const SECRET = process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex");
 const MAX_SESSIONS = +(process.env.MAX_SESSIONS || 1);
 const MAX_MS = +(process.env.MAX_LIVE_MS || 4 * 3600 * 1000);
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
-  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,http://127.0.0.1:8901,http://localhost:8901,https://zahidstack-video-live.vercel.app")
+  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,https://zahidstack-video-live.vercel.app,http://127.0.0.1:8901,http://localhost:8901")
   .split(",").map(s => s.trim());
 const TEST_YT = process.env.TEST_RTMP_YT || "";   // test sinks only, unset in prod
 const TEST_FB = process.env.TEST_RTMP_FB || "";
@@ -23,8 +24,8 @@ function cors(req, res) {
     res.setHeader("Access-Control-Allow-Origin", o);
     res.setHeader("Vary", "Origin");
   }
-  res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,X-File-Name");
 }
 function makeToken(ip) {
   const exp = Date.now() + 10 * 60 * 1000;
@@ -46,9 +47,113 @@ function checkToken(tok, ip) {
   return true;
 }
 
-const server = http.createServer((req, res) => {
+
+/* ---- Server-side video live: relay pulls own video (Drive/direct link or
+   temp upload) and loops to YT/FB; continues if user's net/PC goes off.
+   Keys + files: memory/temp only, deleted on stop/end. Auto cap MAX_MS. ---- */
+const VL_MAX_UPLOAD=+(process.env.VL_MAX_UPLOAD_MB||100)*1024*1024;
+const vlUploads=new Map(), vlSessions=new Map();
+function vlCode(){return crypto.randomBytes(4).toString("hex").toUpperCase();}
+function vlJson(res,code,obj){res.writeHead(code,{"Content-Type":"application/json"});res.end(JSON.stringify(obj));}
+function vlOriginOk(req){const o=req.headers.origin||"";return !o||ALLOWED_ORIGINS.includes(o);}
+function vlReadBody(req,cap){return new Promise((resolve,reject)=>{let n=0;const c=[];req.on("data",d=>{n+=d.length;if(n>cap){reject(new Error("too-big"));req.destroy();}else c.push(d);});req.on("end",()=>resolve(Buffer.concat(c)));req.on("error",reject);});}
+function vlVideoUrl(raw){
+  let u; try{u=new URL(String(raw||""));}catch{return null;}
+  if(u.protocol!=="https:")return null;
+  const h=u.hostname.toLowerCase();
+  if(h==="localhost"||h.endsWith(".local")||/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.)/.test(h))return null;
+  if(h==="drive.google.com"){
+    const m=u.pathname.match(/\/file\/d\/([\w-]+)/)||u.search.match(/[?&]id=([\w-]+)/);
+    if(!m)return null;
+    return "https://drive.google.com/uc?export=download&id="+m[1];
+  }
+  if(!/\.(mp4|mov|webm|mkv|m4v)(\?|$)/i.test(u.pathname+u.search))return null;
+  return u.toString();
+}
+function vlDest(name,key){
+  const ok=k=>typeof k==="string"&&k.length>=8&&k.length<=200&&!/[\s/\\]/.test(k);
+  if(name==="youtube"&&(TEST_YT||ok(key)))return TEST_YT||("rtmp://a.rtmp.youtube.com/live2/"+key);
+  if(name==="facebook"&&(TEST_FB||ok(key)))return TEST_FB||("rtmps://live-api-s.facebook.com:443/rtmp/"+key);
+  return null;
+}
+async function vlHandle(req,res,url){
+  if(!url.pathname.startsWith("/video-live/"))return false;
+  if(!vlOriginOk(req)){vlJson(res,403,{error:"origin"});return true;}
+  if(url.pathname==="/video-live/upload"&&req.method==="POST"){
+    try{
+      const body=await vlReadBody(req,VL_MAX_UPLOAD);
+      if(body.length<1024)throw new Error("empty");
+      const id=vlCode()+vlCode();
+      const ext=(path.extname(req.headers["x-file-name"]||"video.mp4").slice(0,6)||".mp4").replace(/[^\w.]/g,"");
+      const file=path.join(os.tmpdir(),"vl-"+id+ext);
+      fs.writeFileSync(file,body);
+      vlUploads.set(id,{file,exp:Date.now()+30*60e3});
+      setTimeout(()=>{const u=vlUploads.get(id);if(u&&!u.used){try{fs.unlinkSync(u.file);}catch{}vlUploads.delete(id);}},30*60e3);
+      vlJson(res,200,{uploadId:id,sizeMB:Math.round(body.length/1048576*10)/10});
+    }catch(e){vlJson(res,e.message==="too-big"?413:400,{error:e.message==="too-big"?"file-too-big":"upload-failed",maxMB:VL_MAX_UPLOAD/1048576});}
+    return true;
+  }
+  if(url.pathname==="/video-live/status"){
+    const s=vlSessions.get((url.searchParams.get("code")||"").toUpperCase());
+    if(!s){vlJson(res,404,{error:"not-found"});return true;}
+    vlJson(res,200,{code:s.code,state:s.state,loop:s.loop,startedAt:s.startedAt,endsAt:s.endsAt,destinations:s.destNames,elapsedSec:Math.floor((Date.now()-s.startedAt)/1000)});
+    return true;
+  }
+  if(url.pathname==="/video-live/stop"&&req.method==="POST"){
+    let j={};try{j=JSON.parse((await vlReadBody(req,65536)).toString());}catch{}
+    const s=vlSessions.get(String(j.code||"").toUpperCase());
+    if(s)s.stop("stopped");
+    vlJson(res,200,{ok:true});return true;
+  }
+  if(url.pathname==="/video-live/start"&&req.method==="POST"){
+    let j;try{j=JSON.parse((await vlReadBody(req,65536)).toString());}catch{vlJson(res,400,{error:"bad-json"});return true;}
+    const ip=req.headers["x-forwarded-for"]?.split(",")[0]?.trim()||req.socket.remoteAddress||"?";
+    if(!checkToken(j.token,ip)){vlJson(res,403,{error:"bad-token"});return true;}
+    let input=null,tempFile=null;
+    if(j.uploadId&&vlUploads.has(j.uploadId)){const u=vlUploads.get(j.uploadId);u.used=true;input=u.file;tempFile=u.file;vlUploads.delete(j.uploadId);}
+    else input=vlVideoUrl(j.url);
+    if(!input){vlJson(res,400,{error:"bad-video-link",hint:"Public Google Drive link or direct https MP4 link, or upload a small file."});return true;}
+    const dests=[];
+    if(j.destinations?.youtube?.enabled){const u=vlDest("youtube",j.destinations.youtube.key);if(u)dests.push({name:"youtube",url:u});}
+    if(j.destinations?.facebook?.enabled){const u=vlDest("facebook",j.destinations.facebook.key);if(u)dests.push({name:"facebook",url:u});}
+    if(!dests.length){vlJson(res,400,{error:"bad-key"});return true;}
+    if(active>=MAX_SESSIONS){vlJson(res,503,{error:"busy"});return true;}
+    const bitrate=Math.min(4500,Math.max(800,+j.bitrateKbps||2500));
+    const portrait=j.format==="9:16",tw=portrait?720:1280,th=portrait?1280:720;
+    const args=["-hide_banner","-loglevel","error"];
+    if(j.loop)args.push("-stream_loop","-1");
+    args.push("-re","-i",input,
+      "-map","0:v","-map","0:a?",
+      "-vf",`scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
+      "-af","aresample=async=1:first_pts=0",
+      "-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-profile:v","high","-level","4.0",
+      "-b:v",bitrate+"k","-minrate",bitrate+"k","-maxrate",bitrate+"k","-bufsize",bitrate+"k",
+      "-x264-params","nal-hrd=cbr:force-cfr=1","-g","50","-keyint_min","50","-sc_threshold","0",
+      "-c:a","aac","-b:a","128k","-ar","44100","-ac","2",
+      "-max_muxing_queue_size","2048","-flush_packets","1","-max_delay","0","-muxdelay","0","-muxpreload","0");
+    if(dests.length===1)args.push("-flvflags","no_duration_filesize","-f","flv",dests[0].url);
+    else args.push("-f","tee",dests.map(d=>`[f=flv:flvflags=no_duration_filesize:onfail=ignore]${d.url}`).join("|"));
+    const ff=spawn("ffmpeg",args,{stdio:["ignore","ignore","pipe"]});
+    ff.stderr.on("data",()=>{});
+    active++;
+    const code=vlCode();
+    const sess={code,state:"live",loop:!!j.loop,startedAt:Date.now(),endsAt:Date.now()+MAX_MS,destNames:dests.map(d=>d.name)};
+    sess.stop=(why)=>{if(sess.state!=="live")return;sess.state=why;clearTimeout(sess.timer);active--;try{ff.kill("SIGKILL");}catch{}if(tempFile)try{fs.unlinkSync(tempFile);}catch{}setTimeout(()=>vlSessions.delete(code),10*60e3);};
+    sess.timer=setTimeout(()=>sess.stop("auto-stopped-4h-cap"),MAX_MS);
+    ff.on("close",()=>sess.stop(sess.loop?"error":"ended"));
+    ff.on("error",()=>sess.stop("error"));
+    vlSessions.set(code,sess);
+    console.log("video-live started dests="+sess.destNames.join(",")+" loop="+sess.loop); // never log url/keys
+    vlJson(res,200,{code,state:"live",endsAt:sess.endsAt,maxHours:MAX_MS/3600e3});
+    return true;
+  }
+  vlJson(res,404,{error:"not-found"});return true;
+}
+
+const server = http.createServer(async (req, res) => {
   cors(req, res);
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+  if (await vlHandle(req,res,new URL(req.url,"http://x"))) return;
   if (req.url === "/health" || req.url === "/healthz") {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS }));
