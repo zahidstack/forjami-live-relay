@@ -8,7 +8,7 @@ const fs=require("fs"),os=require("os"),path=require("path");
 const PORT = +(process.env.PORT || 8080);
 const SECRET = process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex");
 const MAX_SESSIONS = +(process.env.MAX_SESSIONS || 1);
-const MAX_MS = +(process.env.MAX_LIVE_MS || 4 * 3600 * 1000);
+const MAX_MS = +(process.env.MAX_LIVE_MS || 24 * 3600 * 1000); // 24h safety cap, env-configurable; user stops earlier normally
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
   "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,https://zahidstack-video-live.vercel.app,http://127.0.0.1:8901,http://localhost:8901")
   .split(",").map(s => s.trim());
@@ -96,13 +96,13 @@ async function vlHandle(req,res,url){
   if(url.pathname==="/video-live/status"){
     const s=vlSessions.get((url.searchParams.get("code")||"").toUpperCase());
     if(!s){vlJson(res,404,{error:"not-found"});return true;}
-    vlJson(res,200,{code:s.code,state:s.state,loop:s.loop,startedAt:s.startedAt,endsAt:s.endsAt,destinations:s.destNames,elapsedSec:Math.floor((Date.now()-s.startedAt)/1000)});
+    vlJson(res,200,{code:s.code,state:s.state,loop:s.loop,scheduledStart:s.scheduledStart||null,startedAt:s.startedAt||null,endsAt:s.endsAt||null,destinations:s.destNames,elapsedSec:s.startedAt?Math.floor((Date.now()-s.startedAt)/1000):0});
     return true;
   }
   if(url.pathname==="/video-live/stop"&&req.method==="POST"){
     let j={};try{j=JSON.parse((await vlReadBody(req,65536)).toString());}catch{}
     const s=vlSessions.get(String(j.code||"").toUpperCase());
-    if(s)s.stop("stopped");
+    if(s)s.stop(s.state==="scheduled"?"cancelled":"stopped");
     vlJson(res,200,{ok:true});return true;
   }
   if(url.pathname==="/video-live/start"&&req.method==="POST"){
@@ -117,34 +117,69 @@ async function vlHandle(req,res,url){
     if(j.destinations?.youtube?.enabled){const u=vlDest("youtube",j.destinations.youtube.key);if(u)dests.push({name:"youtube",url:u});}
     if(j.destinations?.facebook?.enabled){const u=vlDest("facebook",j.destinations.facebook.key);if(u)dests.push({name:"facebook",url:u});}
     if(!dests.length){vlJson(res,400,{error:"bad-key"});return true;}
-    if(active>=MAX_SESSIONS){vlJson(res,503,{error:"busy"});return true;}
-    const bitrate=Math.min(4500,Math.max(800,+j.bitrateKbps||2500));
-    const portrait=j.format==="9:16",tw=portrait?720:1280,th=portrait?1280:720;
-    const args=["-hide_banner","-loglevel","error"];
-    if(j.loop)args.push("-stream_loop","-1");
-    args.push("-re","-i",input,
-      "-map","0:v","-map","0:a?",
-      "-vf",`scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
-      "-af","aresample=async=1:first_pts=0",
-      "-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-profile:v","high","-level","4.0",
-      "-b:v",bitrate+"k","-minrate",bitrate+"k","-maxrate",bitrate+"k","-bufsize",bitrate+"k",
-      "-x264-params","nal-hrd=cbr:force-cfr=1","-g","50","-keyint_min","50","-sc_threshold","0",
-      "-c:a","aac","-b:a","128k","-ar","44100","-ac","2",
-      "-max_muxing_queue_size","2048","-flush_packets","1","-max_delay","0","-muxdelay","0","-muxpreload","0");
-    if(dests.length===1)args.push("-flvflags","no_duration_filesize","-f","flv",dests[0].url);
-    else args.push("-f","tee",dests.map(d=>`[f=flv:flvflags=no_duration_filesize:onfail=ignore]${d.url}`).join("|"));
-    const ff=spawn("ffmpeg",args,{stdio:["ignore","ignore","pipe"]});
-    ff.stderr.on("data",()=>{});
-    active++;
+    // Schedule: startAt epoch ms (site sends Asia/Dhaka choice converted), optional endAt/durationMin.
+    const now=Date.now();
+    const startAt=+j.startAt||0;
+    if(startAt && startAt<now-60e3){vlJson(res,400,{error:"start-in-past"});return true;}
+    if(startAt>now+7*24*3600e3){vlJson(res,400,{error:"start-too-far",hint:"Schedule within 7 days."});return true;}
+    let durMs=MAX_MS;
+    if(+j.durationMin>0)durMs=Math.min(MAX_MS,+j.durationMin*60e3);
+    if(+j.endAt>0&&startAt)durMs=Math.min(MAX_MS,Math.max(60e3,+j.endAt-startAt));
+    if(active>=MAX_SESSIONS && !(startAt>now+5e3)){vlJson(res,503,{error:"busy"});return true;}
     const code=vlCode();
-    const sess={code,state:"live",loop:!!j.loop,startedAt:Date.now(),endsAt:Date.now()+MAX_MS,destNames:dests.map(d=>d.name)};
-    sess.stop=(why)=>{if(sess.state!=="live")return;sess.state=why;clearTimeout(sess.timer);active--;try{ff.kill("SIGKILL");}catch{}if(tempFile)try{fs.unlinkSync(tempFile);}catch{}setTimeout(()=>vlSessions.delete(code),10*60e3);};
-    sess.timer=setTimeout(()=>sess.stop("auto-stopped-4h-cap"),MAX_MS);
-    ff.on("close",()=>sess.stop(sess.loop?"error":"ended"));
-    ff.on("error",()=>sess.stop("error"));
+    const sess={code,state:"scheduled",loop:!!j.loop,scheduledStart:startAt>now?startAt:now,
+      startedAt:null,endsAt:null,destNames:dests.map(d=>d.name)};
+    // Keys live only inside dests URLs in server memory until live ends/cancelled, then erased.
+    let cfg={input,tempFile,dests,bitrate:Math.min(4500,Math.max(800,+j.bitrateKbps||2500)),
+             portrait:j.format==="9:16",loop:!!j.loop,durMs};
+    sess.stop=(why)=>{
+      if(sess.state!=="live"&&sess.state!=="scheduled")return;
+      const wasLive=sess.state==="live"; sess.state=why;
+      clearTimeout(sess.timer); clearTimeout(sess.schedTimer);
+      if(wasLive)active--;
+      if(sess.ff)try{sess.ff.kill("SIGKILL");}catch{}
+      if(cfg&&cfg.tempFile)try{fs.unlinkSync(cfg.tempFile);}catch{}
+      cfg=null; // erase keys/input refs
+      setTimeout(()=>vlSessions.delete(code),10*60e3);
+    };
+    const launch=()=>{
+      if(sess.state!=="scheduled"||!cfg)return;
+      if(active>=MAX_SESSIONS){sess.state="error-busy";cfg=null;return;}
+      const {input,tempFile,dests,bitrate,portrait,durMs}=cfg;
+      const tw=portrait?720:1280,th=portrait?1280:720;
+      const args=["-hide_banner","-loglevel","error"];
+      if(cfg.loop)args.push("-stream_loop","-1");
+      args.push("-re","-i",input,
+        "-map","0:v","-map","0:a?",
+        "-vf",`scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
+        "-af","aresample=async=1:first_pts=0",
+        "-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-profile:v","high","-level","4.0",
+        "-b:v",bitrate+"k","-minrate",bitrate+"k","-maxrate",bitrate+"k","-bufsize",bitrate+"k",
+        "-x264-params","nal-hrd=cbr:force-cfr=1","-g","50","-keyint_min","50","-sc_threshold","0",
+        "-c:a","aac","-b:a","128k","-ar","44100","-ac","2",
+        "-max_muxing_queue_size","2048","-flush_packets","1","-max_delay","0","-muxdelay","0","-muxpreload","0");
+      if(dests.length===1)args.push("-flvflags","no_duration_filesize","-f","flv",dests[0].url);
+      else args.push("-f","tee",dests.map(d=>`[f=flv:flvflags=no_duration_filesize:onfail=ignore]${d.url}`).join("|"));
+      const ff=spawn("ffmpeg",args,{stdio:["ignore","ignore","pipe"]});
+      ff.stderr.on("data",()=>{});
+      sess.ff=ff; active++;
+      sess.state="live"; sess.startedAt=Date.now(); sess.endsAt=sess.startedAt+durMs;
+      sess.timer=setTimeout(()=>sess.stop("auto-stopped-cap"),durMs);
+      ff.on("close",()=>sess.stop(sess.loop?"error":"ended"));
+      ff.on("error",()=>sess.stop("error"));
+      console.log("video-live started dests="+sess.destNames.join(",")+" loop="+sess.loop); // never log url/keys
+    };
     vlSessions.set(code,sess);
-    console.log("video-live started dests="+sess.destNames.join(",")+" loop="+sess.loop); // never log url/keys
-    vlJson(res,200,{code,state:"live",endsAt:sess.endsAt,maxHours:MAX_MS/3600e3});
+    if(startAt>now+5e3){
+      sess.schedTimer=setTimeout(launch,startAt-now);
+      console.log("video-live scheduled dests="+sess.destNames.join(",")); // never log url/keys
+      vlJson(res,200,{code,state:"scheduled",scheduledStart:startAt,endsAt:startAt+durMs,maxHours:MAX_MS/3600e3,
+        warning:"Keys held in server memory until start; server restart loses this schedule."});
+    }else{
+      launch();
+      if(sess.state!=="live"){vlJson(res,503,{error:"busy"});return true;}
+      vlJson(res,200,{code,state:"live",endsAt:sess.endsAt,maxHours:MAX_MS/3600e3});
+    }
     return true;
   }
   vlJson(res,404,{error:"not-found"});return true;
@@ -156,7 +191,7 @@ const server = http.createServer(async (req, res) => {
   if (await vlHandle(req,res,new URL(req.url,"http://x"))) return;
   if (req.url === "/health" || req.url === "/healthz") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS }));
+    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS, maxHours: MAX_MS/3600e3 }));
   }
   if (req.url === "/token") {
     const ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket.remoteAddress || "?";
