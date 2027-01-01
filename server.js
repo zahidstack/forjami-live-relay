@@ -10,7 +10,7 @@ const SECRET = process.env.RELAY_SECRET || crypto.randomBytes(32).toString("hex"
 const MAX_SESSIONS = +(process.env.MAX_SESSIONS || 1);
 const MAX_MS = +(process.env.MAX_LIVE_MS || 24 * 3600 * 1000); // 24h safety cap, env-configurable; user stops earlier normally
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
-  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,https://zahidstack-video-live.vercel.app,http://127.0.0.1:8901,http://localhost:8901")
+  "https://forjami-zahidstack.vercel.app,https://zahidstack-live.vercel.app,https://zahidstack-studio.vercel.app,https://zahidstack-video-live.vercel.app,https://forjamilive.bbroot.com,http://127.0.0.1:8901,http://localhost:8901")
   .split(",").map(s => s.trim());
 const TEST_YT = process.env.TEST_RTMP_YT || "";   // test sinks only, unset in prod
 const TEST_FB = process.env.TEST_RTMP_FB || "";
@@ -28,13 +28,13 @@ function normalizeDests(input){
   const seen=new Set(), out=[];
   for(const d of list.slice(0,MAX_DESTS)){
     if(!d||d.enabled===false) continue;
-    const platform=d.platform==="facebook"?"facebook":d.platform==="youtube"?"youtube":null;
+    const platform=["youtube","facebook","pipratube"].includes(d.platform)?d.platform:null;
     if(!platform) continue;
     let id=String(d.id||platform).toLowerCase().replace(/[^a-z0-9_-]/g,"").slice(0,32)||platform;
     if(seen.has(id)) id=(id+"-"+out.length).slice(0,32);
     seen.add(id);
     const label=String(d.label||"").replace(/[\u0000-\u001f\u007f]/g,"").trim().slice(0,40);
-    out.push({id,platform,label,key:typeof d.key==="string"?d.key.trim():""});
+    out.push({id,platform,label,key:typeof d.key==="string"?d.key.trim():"",server:typeof d.server==="string"?d.server.trim().slice(0,300):""});
   }
   return out;
 }
@@ -43,6 +43,9 @@ function destUrlFor(d){
   if(TEST_BASE) return TEST_BASE+d.id+".flv";
   if(d.platform==="youtube"&&(TEST_YT||ok(d.key)))return TEST_YT||("rtmp://a.rtmp.youtube.com/live2/"+d.key);
   if(d.platform==="facebook"&&(TEST_FB||ok(d.key)))return TEST_FB||("rtmps://live-api-s.facebook.com:443/rtmp/"+d.key);
+  if(d.platform==="pipratube"&&ok(d.key)&&/^rtmps?:\/\/[^\s]+$/i.test(d.server||"")){
+    const base=d.server.replace(/\/+$/,"");
+    return base+"/"+d.key; }
   return null;
 }
 function resolveDests(input){
@@ -106,6 +109,84 @@ function vlVideoUrl(raw){
   if(!/\.(mp4|mov|webm|mkv|m4v)(\?|$)/i.test(u.pathname+u.search))return null;
   return u.toString();
 }
+
+/* ---- Server-live overlay: breaking ticker + logo drawn by ffmpeg on the
+   relay, so keep-live/schedule shows them with the user's PC off.
+   Text goes via temp textfiles (no filter escaping), logo via temp file;
+   all deleted when the live ends/cancels. Nothing is saved. ---- */
+const VL_THEMES={news:{bar:"0x080a12@0.92",label:"0xd90429",accent:"0xef233c",text:"white"},
+  podcast:{bar:"0x080a12@0.92",label:"0xb45309",accent:"0xf59e0b",text:"white"},
+  minimal:{bar:"0xf8fafc@0.96",label:"0x111827",accent:"0x374151",text:"0x111827"},
+  colorful:{bar:"0x7c3aed@0.95",label:"0x111827",accent:"0xf59e0b",text:"white"}};
+function vlFont(text){
+  const bengali=/[\u0980-\u09ff]/.test(text||"");
+  const cands=bengali
+    ? ["/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+       "/usr/share/fonts/truetype/noto/NotoSerifBengali-Bold.ttf"]
+    : [process.env.VL_FONT,"/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+       "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf"];
+  for(const c of cands) if(c&&fs.existsSync(c)) return c;
+  return null; // drawtext then uses fontconfig default
+}
+function vlOverlay(raw,code){
+  if(!raw||typeof raw!=="object") return null;
+  const files=[]; const out={files};
+  const clean=(v,n)=>String(v||"").replace(/[\u0000-\u001f\u007f]/g," ").trim().slice(0,n);
+  if(raw.ticker&&clean(raw.ticker.text,300)){
+    const t=raw.ticker;
+    out.ticker={text:clean(t.text,300),label:clean(t.label,14)||"BREAKING",
+      theme:VL_THEMES[t.theme]?t.theme:"news",
+      speed:Math.min(220,Math.max(40,+t.speed||100))};
+    for(const k of ["text","label"]){
+      const f=path.join(os.tmpdir(),"vl-"+code+"-"+k+".txt");
+      fs.writeFileSync(f,out.ticker[k],"utf8"); files.push(f); out.ticker[k+"File"]=f;
+    }
+  }
+  if(raw.logo&&typeof raw.logo.dataUrl==="string"){
+    const m=raw.logo.dataUrl.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/);
+    if(m){
+      const buf=Buffer.from(m[2],"base64");
+      if(buf.length>100&&buf.length<=400*1024){
+        const f=path.join(os.tmpdir(),"vl-"+code+"-logo."+(m[1]==="jpeg"?"jpg":m[1]));
+        fs.writeFileSync(f,buf); files.push(f);
+        out.logo={file:f,pos:["tl","tr","bl","br"].includes(raw.logo.pos)?raw.logo.pos:"tr",
+          size:Math.min(320,Math.max(40,+raw.logo.size||140))};
+      }
+    }
+  }
+  if(!out.ticker&&!out.logo){files.forEach(f=>{try{fs.unlinkSync(f);}catch{}});return null;}
+  return out;
+}
+function vlFilter(ov,tw,th){
+  const sc=Math.min(tw,th)/720, bh=Math.round(56*sc);
+  let chain=`[0:v]scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25[base]`;
+  let cur="base";
+  if(ov&&ov.logo){
+    const w=Math.round(ov.logo.size*(tw/1280)), m=Math.round(24*(tw/1280));
+    const x=ov.logo.pos.includes("l")?m:`main_w-overlay_w-${m}`;
+    const yOff=(ov.ticker?bh:0)+m;
+    const y=ov.logo.pos.startsWith("t")?m:`main_h-overlay_h-${yOff}`;
+    chain+=`;[1:v]scale=${w}:-1[logo];[${cur}][logo]overlay=${x}:${y}[withlogo]`;
+    cur="withlogo";
+  }
+  if(ov&&ov.ticker){
+    const t=ov.ticker, thm=VL_THEMES[t.theme];
+    const ffT=vlFont(t.text)?`fontfile='${vlFont(t.text)}':`:"";
+    const ffL=vlFont(t.label)?`fontfile='${vlFont(t.label)}':`:"";
+    const labelW=Math.round(Math.max(150*sc,t.label.length*21*sc+44*sc));
+    const speed=Math.round(t.speed*sc);
+    chain+=`;[${cur}]drawbox=x=0:y=${th-bh}:w=${tw}:h=${bh}:color=${thm.bar}:t=fill`+
+      `,drawtext=${ffT}textfile='${t.textFile}':expansion=none:fontsize=${Math.round(29*sc)}:fontcolor=${thm.text}`+
+      `:x='${tw}-mod(t*${speed}\,text_w+${tw-labelW+Math.round(60*sc)})':y=${th-bh}+(${bh}-text_h)/2`+
+      `,drawbox=x=0:y=${th-bh}:w=${labelW}:h=${bh}:color=${thm.label}:t=fill`+
+      `,drawbox=x=0:y=${th-bh-Math.max(2,Math.round(3*sc))}:w=${tw}:h=${Math.max(2,Math.round(3*sc))}:color=${thm.accent}:t=fill`+
+      `,drawtext=${ffL}textfile='${t.labelFile}':expansion=none:fontsize=${Math.round(30*sc)}:fontcolor=white`+
+      `:x=(${labelW}-text_w)/2:y=${th-bh}+(${bh}-text_h)/2,format=yuv420p[vout]`;
+  } else chain+=`;[${cur}]format=yuv420p[vout]`;
+  return chain;
+}
+
 async function vlHandle(req,res,url){
   if(!url.pathname.startsWith("/video-live/"))return false;
   if(!vlOriginOk(req)){vlJson(res,403,{error:"origin"});return true;}
@@ -123,10 +204,18 @@ async function vlHandle(req,res,url){
     }catch(e){vlJson(res,e.message==="too-big"?413:400,{error:e.message==="too-big"?"file-too-big":"upload-failed",maxMB:VL_MAX_UPLOAD/1048576});}
     return true;
   }
+  if(url.pathname==="/video-live/upload-delete"&&(req.method==="POST"||req.method==="DELETE")){
+    let j={};try{j=JSON.parse((await vlReadBody(req,65536)).toString());}catch{}
+    const id=String(j.uploadId||url.searchParams.get("uploadId")||"");
+    const u=vlUploads.get(id);
+    if(u&&!u.used){try{fs.unlinkSync(u.file);}catch{}vlUploads.delete(id);vlJson(res,200,{ok:true,deleted:true});}
+    else vlJson(res,200,{ok:true,deleted:false});
+    return true;
+  }
   if(url.pathname==="/video-live/status"){
     const s=vlSessions.get((url.searchParams.get("code")||"").toUpperCase());
     if(!s){vlJson(res,404,{error:"not-found"});return true;}
-    vlJson(res,200,{code:s.code,state:s.state,loop:s.loop,scheduledStart:s.scheduledStart||null,startedAt:s.startedAt||null,endsAt:s.endsAt||null,destinations:s.destNames,elapsedSec:s.startedAt?Math.floor((Date.now()-s.startedAt)/1000):0});
+    vlJson(res,200,{code:s.code,state:s.state,loop:s.loop,scheduledStart:s.scheduledStart||null,startedAt:s.startedAt||null,endsAt:s.endsAt||null,destinations:s.destNames,overlay:!!s.overlay,elapsedSec:s.startedAt?Math.floor((Date.now()-s.startedAt)/1000):0});
     return true;
   }
   if(url.pathname==="/video-live/stop"&&req.method==="POST"){
@@ -136,7 +225,7 @@ async function vlHandle(req,res,url){
     vlJson(res,200,{ok:true});return true;
   }
   if(url.pathname==="/video-live/start"&&req.method==="POST"){
-    let j;try{j=JSON.parse((await vlReadBody(req,65536)).toString());}catch{vlJson(res,400,{error:"bad-json"});return true;}
+    let j;try{j=JSON.parse((await vlReadBody(req,1536*1024)).toString());}catch{vlJson(res,400,{error:"bad-json"});return true;}
     const ip=req.headers["x-forwarded-for"]?.split(",")[0]?.trim()||req.socket.remoteAddress||"?";
     if(!checkToken(j.token,ip)){vlJson(res,403,{error:"bad-token"});return true;}
     let input=null,tempFile=null;
@@ -155,11 +244,12 @@ async function vlHandle(req,res,url){
     if(+j.endAt>0&&startAt)durMs=Math.min(MAX_MS,Math.max(60e3,+j.endAt-startAt));
     if(active>=MAX_SESSIONS && !(startAt>now+5e3)){vlJson(res,503,{error:"busy"});return true;}
     const code=vlCode();
-    const sess={code,state:"scheduled",loop:!!j.loop,scheduledStart:startAt>now?startAt:now,
+    const overlay=vlOverlay(j.overlay,code);
+    const sess={code,state:"scheduled",loop:!!j.loop,overlay:!!overlay,scheduledStart:startAt>now?startAt:now,
       startedAt:null,endsAt:null,destNames:dests.map(d=>d.name)};
     // Keys live only inside dests URLs in server memory until live ends/cancelled, then erased.
     let cfg={input,tempFile,dests,bitrate:Math.min(4500,Math.max(800,+j.bitrateKbps||2500)),
-             portrait:j.format==="9:16",loop:!!j.loop,durMs};
+             portrait:j.format==="9:16",loop:!!j.loop,durMs,overlay};
     sess.stop=(why)=>{
       if(sess.state!=="live"&&sess.state!=="scheduled")return;
       const wasLive=sess.state==="live"; sess.state=why;
@@ -167,25 +257,29 @@ async function vlHandle(req,res,url){
       if(wasLive)active--;
       if(sess.ff)try{sess.ff.kill("SIGKILL");}catch{}
       if(cfg&&cfg.tempFile)try{fs.unlinkSync(cfg.tempFile);}catch{}
+      if(cfg&&cfg.overlay)cfg.overlay.files.forEach(f=>{try{fs.unlinkSync(f);}catch{}});
       cfg=null; // erase keys/input refs
       setTimeout(()=>vlSessions.delete(code),10*60e3);
     };
     const launch=()=>{
       if(sess.state!=="scheduled"||!cfg)return;
       if(active>=MAX_SESSIONS){sess.state="error-busy";cfg=null;return;}
-      const {input,tempFile,dests,bitrate,portrait,durMs}=cfg;
+      const {input,tempFile,dests,bitrate,portrait,durMs,overlay}=cfg;
       const tw=portrait?720:1280,th=portrait?1280:720;
       const args=["-hide_banner","-loglevel","error"];
       if(cfg.loop)args.push("-stream_loop","-1");
-      args.push("-re","-i",input,
-        "-map","0:v","-map","0:a?",
-        "-vf",`scale=${tw}:${th}:force_original_aspect_ratio=decrease,pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2,fps=25,format=yuv420p`,
+      args.push("-re","-i",input);
+      if(overlay&&overlay.logo)args.push("-loop","1","-framerate","25","-i",overlay.logo.file);
+      args.push(
+        "-filter_complex",vlFilter(overlay,tw,th),
+        "-map","[vout]","-map","0:a?",
         "-af","aresample=async=1:first_pts=0",
         "-c:v","libx264","-preset","ultrafast","-tune","zerolatency","-profile:v","high","-level","4.0",
         "-b:v",bitrate+"k","-minrate",bitrate+"k","-maxrate",bitrate+"k","-bufsize",bitrate+"k",
         "-x264-params","nal-hrd=cbr:force-cfr=1","-g","50","-keyint_min","50","-sc_threshold","0",
         "-c:a","aac","-b:a","128k","-ar","44100","-ac","2",
         "-max_muxing_queue_size","2048","-flush_packets","1","-max_delay","0","-muxdelay","0","-muxpreload","0");
+      if(!cfg.loop&&overlay&&overlay.logo)args.push("-shortest");
       if(dests.length===1)args.push("-flvflags","no_duration_filesize","-f","flv",dests[0].url);
       else args.push("-f","tee",dests.map(d=>`[f=flv:flvflags=no_duration_filesize:onfail=ignore]${d.url}`).join("|"));
       const ff=spawn("ffmpeg",args,{stdio:["ignore","ignore","pipe"]});
@@ -202,11 +296,11 @@ async function vlHandle(req,res,url){
       sess.schedTimer=setTimeout(launch,startAt-now);
       console.log("video-live scheduled dests="+dests.length); // never log url/keys/labels
       vlJson(res,200,{code,state:"scheduled",scheduledStart:startAt,endsAt:startAt+durMs,maxHours:MAX_MS/3600e3,
-        warning:"Keys held in server memory until start; server restart loses this schedule."});
+        overlay:!!overlay,warning:"Keys held in server memory until start; server restart loses this schedule."});
     }else{
       launch();
       if(sess.state!=="live"){vlJson(res,503,{error:"busy"});return true;}
-      vlJson(res,200,{code,state:"live",endsAt:sess.endsAt,maxHours:MAX_MS/3600e3});
+      vlJson(res,200,{code,state:"live",endsAt:sess.endsAt,maxHours:MAX_MS/3600e3,overlay:!!overlay});
     }
     return true;
   }
@@ -219,7 +313,7 @@ const server = http.createServer(async (req, res) => {
   if (await vlHandle(req,res,new URL(req.url,"http://x"))) return;
   if (req.url === "/health" || req.url === "/healthz") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS, maxHours: MAX_MS/3600e3, maxDests: MAX_DESTS }));
+    return res.end(JSON.stringify({ ok: true, active, max: MAX_SESSIONS, maxHours: MAX_MS/3600e3, maxDests: MAX_DESTS, overlay: true }));
   }
   if (req.url === "/token") {
     const ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket.remoteAddress || "?";
@@ -284,7 +378,7 @@ function handleSession(sock) {
     const first = pl => { const d=[...liveDestIds].find(id=>destPlatform[id]===pl);
       return d?destState[d]:"off"; };
     send({ type: "status", destinations: {...destState},
-           youtube: first("youtube"), facebook: first("facebook") });
+           youtube: first("youtube"), facebook: first("facebook"), pipratube: first("pipratube") });
   }
   const destPlatform = {};
   function drainPace() {
